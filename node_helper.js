@@ -37,14 +37,24 @@ module.exports = NodeHelper.create({
     },
 
     // Helper: Download raw image
+// Helper: Download raw or scaled image
     downloadRaw: async function (url, dest) {
-        console.log("MMM-Art: Downloading " + url + "...");
+        // If it's a Wikimedia Commons URL, request a 1920px width scaled thumbnail
+        let fetchUrl = url;
+        if (url.includes("upload.wikimedia.org")) {
+            const filename = url.split("/").pop();
+            fetchUrl = `https://commons.wikimedia.org/wiki/Special:FilePath/${filename}?width=1920`;
+        }
+
+        console.log("MMM-Art: Downloading " + path.basename(dest) + "...");
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 60000); // 60s timeout for raw download
+        const timeout = setTimeout(() => controller.abort(), 60000);
 
         try {
-            const response = await fetch(url, {
-                headers: { 'User-Agent': 'MMM-Art/1.0' },
+            const response = await fetch(fetchUrl, {
+                headers: {
+                    'User-Agent': 'MMM-Art/1.0 (https://github.com/MagicMirrorOrg/MagicMirror)'
+                },
                 signal: controller.signal
             });
 
@@ -55,7 +65,7 @@ module.exports = NodeHelper.create({
             console.log("MMM-Art: Download finished: " + path.basename(dest));
         } catch (e) {
             clearTimeout(timeout);
-            if (fs.existsSync(dest)) fs.unlinkSync(dest); // Cleanup partial
+            if (fs.existsSync(dest)) fs.unlinkSync(dest);
             throw e;
         }
     },
@@ -63,7 +73,7 @@ module.exports = NodeHelper.create({
     // Helper: Resize with ImageMagick (Fallback)
     resizeWithImageMagick: function (src, dest, width, height) {
         return new Promise((resolve, reject) => {
-            // Use 'convert' to resize. 
+            // Use 'convert' to resize.
             // -resize WxH\> only shrinks if larger (standard behavior)
             // -quality 80
             const cmd = `convert "${src}" -resize ${width}x${height}\\> -quality 80 "${dest}"`;
@@ -153,47 +163,52 @@ module.exports = NodeHelper.create({
         const query = `
       SELECT ?painting ?paintingLabel ?title ?image ?artist ?artistLabel ?artistBirth ?artistDeath ?date ?collection ?collectionLabel ?description WHERE {
         VALUES ?painting { ${valuesPart} }
-        
+
         SERVICE wikibase:label { bd:serviceParam wikibase:language "[AUTO_LANGUAGE],en". }
 
         ?painting wdt:P18 ?image.
-        
-        OPTIONAL { 
-          ?painting wdt:P1476 ?title. 
+
+        OPTIONAL {
+          ?painting wdt:P1476 ?title.
         }
-        OPTIONAL { 
-          ?painting wdt:P170 ?artist. 
+        OPTIONAL {
+          ?painting wdt:P170 ?artist.
           OPTIONAL { ?artist wdt:P569 ?artistBirth. }
           OPTIONAL { ?artist wdt:P570 ?artistDeath. }
         }
         OPTIONAL { ?painting wdt:P571 ?date. }
         OPTIONAL { ?painting wdt:P195 ?collection. }
-        OPTIONAL { 
-          ?painting schema:description ?description. 
-          FILTER (lang(?description) = "en") 
+        OPTIONAL {
+          ?painting schema:description ?description.
+          FILTER (lang(?description) = "en")
         }
       }
     `;
 
-        const url = `https://query.wikidata.org/sparql?query=${encodeURIComponent(query)}&format=json`;
+const sparqlUrl = "https://query.wikidata.org/sparql";
 
         let attempts = 0;
         const maxAttempts = 3;
-        const timeoutMs = 15000;
+        const timeoutMs = 45000;
 
         while (attempts < maxAttempts) {
             try {
                 attempts++;
-                console.log(`MMM-Art: Requesting URL (Attempt ${attempts}/${maxAttempts}): ${url}`);
+                console.log(`MMM-Art: Requesting URL (Attempt ${attempts}/${maxAttempts})...`);
 
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
-                const response = await fetch(url, {
+                const response = await fetch(sparqlUrl, {
+                    method: 'POST',
+                    agent: false, // Prevents persistent socket reuse drops
                     headers: {
-                        'User-Agent': 'MMM-Art/1.0 (MagicMirror Module; https://github.com/yourusername/mmm-art)',
-                        'Accept': 'application/sparql-results+json'
+                        'User-Agent': 'MMM-Art/1.0 (https://github.com/MagicMirrorOrg/MagicMirror)',
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Accept': 'application/sparql-results+json',
+                        'Connection': 'close'
                     },
+                    body: `query=${encodeURIComponent(query)}&format=json`,
                     signal: controller.signal
                 });
 
@@ -299,7 +314,7 @@ module.exports = NodeHelper.create({
                 // PROBLEM: If we exclude it from 'results', backgroundCache won't download it.
                 // FIX: Pass all items to backgroundCache, but only send filtered list to frontend?
                 // OR: Include it in results but mark it hidden? Frontend doesn't support hidden.
-                // BETTER FIX: 'results' contains ONLY displayable items. 
+                // BETTER FIX: 'results' contains ONLY displayable items.
                 // We need a separate list for 'allCandidates' or just re-parse data in backgroundCache?
                 // Let's pass 'allCandidates' to backgroundCache.
             }
@@ -355,16 +370,16 @@ module.exports = NodeHelper.create({
             if (!fs.existsSync(origPath) || fs.statSync(origPath).size === 0) {
                 try {
                     await this.downloadRaw(item.image, origPath);
-                    // Minimal delay
-                    await new Promise(resolve => setTimeout(resolve, 500));
+                    // 2.5 second delay
+                    await new Promise(resolve => setTimeout(resolve, 2500));
 
                     // UPDATE FRONTEND IMMEDIATELY
                     // We need to regenerate the display list
-                    // Since we don't store full metadata in 'allCandidates', we might just assume 
+                    // Since we don't store full metadata in 'allCandidates', we might just assume
                     // we can't easily regenerate 'processResults' output without the original 'data' object.
                     // Storing 'data' object globally? Or just fetch again?
                     // Re-fetching is bad.
-                    // Solution: 'allCandidates' should contain full metadata? 
+                    // Solution: 'allCandidates' should contain full metadata?
                     // Let's rely on the fact that if we just send the NEW file info? No, frontend expects full list.
                     // Hack: We need the full 'data' object to re-run processResults.
                     // Use 'this.lastData' if we save it.
@@ -375,7 +390,11 @@ module.exports = NodeHelper.create({
                     }
 
                 } catch (e) {
-                    console.error("MMM-Art: Failed to download raw " + filename, e);
+                    console.error("MMM-Art: Failed to download "  + filename, e);
+                    if (e.message.includes("Too Many Requests")) {
+                        console.log("MMM-Art: Rate limit hit. Backing off for 10 seconds...");
+                        await new Promise(resolve => setTimeout(resolve, 10000));
+                    }
                 }
             }
         }
